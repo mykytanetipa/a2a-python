@@ -1,5 +1,8 @@
 import base64
 import json
+import logging
+
+from datetime import datetime
 
 import pytest
 
@@ -464,6 +467,12 @@ def test_send_message_configuration_conversion_minimal():
     assert v03_restored == v03_expected_restored
 
 
+def test_send_message_configuration_conversion_history_length_zero():
+    v03_config = types_v03.MessageSendConfiguration(history_length=0)
+    v10_config = to_core_send_message_configuration(v03_config)
+    assert not v10_config.HasField('history_length')
+
+
 def test_artifact_conversion_full():
     v03_artifact = types_v03.Artifact(
         artifact_id='a1',
@@ -774,6 +783,104 @@ def test_oauth_flows_conversion_password():
     assert v10_flows == v10_expected
     v03_restored = to_compat_oauth_flows(v10_flows)
     assert v03_restored == v03_flows
+
+
+def _v03_flow(name: str):
+    """Builds a minimal v0.3 OAuth flow object of the named kind."""
+    if name == 'authorization_code':
+        return types_v03.AuthorizationCodeOAuthFlow(
+            authorization_url='http://auth',
+            token_url='http://token',  # noqa: S106
+            scopes={'a': 'b'},
+        )
+    if name == 'client_credentials':
+        return types_v03.ClientCredentialsOAuthFlow(
+            token_url='http://token2',  # noqa: S106
+            scopes={'c': 'd'},
+        )
+    if name == 'implicit':
+        return types_v03.ImplicitOAuthFlow(
+            authorization_url='http://auth2',
+            scopes={'e': 'f'},
+        )
+    return types_v03.PasswordOAuthFlow(
+        token_url='http://token3',  # noqa: S106
+        scopes={'g': 'h'},
+    )
+
+
+@pytest.mark.parametrize(
+    ('declared', 'expected'),
+    [
+        # A card offering both ends of the range must not be narrowed to the
+        # resource-owner password flow, which hands the agent the user's
+        # credentials.
+        (('authorization_code', 'password'), 'authorization_code'),
+        (('client_credentials', 'password'), 'client_credentials'),
+        (('implicit', 'password'), 'implicit'),
+        (('client_credentials', 'implicit'), 'client_credentials'),
+        (
+            (
+                'authorization_code',
+                'client_credentials',
+                'implicit',
+                'password',
+            ),
+            'authorization_code',
+        ),
+    ],
+)
+def test_oauth_flows_conversion_keeps_safest_of_multiple_flows(
+    declared: tuple[str, ...], expected: str
+):
+    """v1.0 OAuthFlows is a oneof, so the safest declared flow is the one kept."""
+    v03_flows = types_v03.OAuthFlows(
+        **{name: _v03_flow(name) for name in declared}
+    )
+
+    v10_flows = to_core_oauth_flows(v03_flows)
+
+    assert v10_flows.WhichOneof('flow') == expected
+
+
+def test_oauth_flows_conversion_warns_when_narrowing(caplog):
+    """Dropping a declared flow is visible to the operator."""
+    v03_flows = types_v03.OAuthFlows(
+        authorization_code=_v03_flow('authorization_code'),
+        password=_v03_flow('password'),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        to_core_oauth_flows(v03_flows)
+
+    assert 'lists multiple flows' in caplog.text
+    assert "'authorization_code'" in caplog.text
+
+
+def test_oauth_flows_conversion_empty():
+    """A v0.3 object declaring no flow converts to an empty v1.0 oneof."""
+    v10_flows = to_core_oauth_flows(types_v03.OAuthFlows())
+
+    assert v10_flows.WhichOneof('flow') is None
+
+
+def test_security_scheme_oauth2_multiple_flows_keeps_safest():
+    """The narrowing survives through the enclosing security scheme."""
+    v03_scheme = types_v03.SecurityScheme(
+        root=types_v03.OAuth2SecurityScheme(
+            flows=types_v03.OAuthFlows(
+                authorization_code=_v03_flow('authorization_code'),
+                password=_v03_flow('password'),
+            )
+        )
+    )
+
+    v10_scheme = to_core_security_scheme(v03_scheme)
+
+    assert (
+        v10_scheme.oauth2_security_scheme.flows.WhichOneof('flow')
+        == 'authorization_code'
+    )
 
 
 def test_security_scheme_apikey():
@@ -1348,6 +1455,14 @@ def test_get_task_request_conversion_minimal():
     assert v03_restored == v03_req
 
 
+def test_get_task_request_conversion_history_length_zero():
+    v03_req = types_v03.GetTaskRequest(
+        id='conv', params=types_v03.TaskQueryParams(id='t1', history_length=0)
+    )
+    v10_req = to_core_get_task_request(v03_req)
+    assert not v10_req.HasField('history_length')
+
+
 def test_cancel_task_request_conversion():
     v03_req = types_v03.CancelTaskRequest(
         id='conv',
@@ -1651,11 +1766,9 @@ def test_oauth_flows_conversion_priority():
     )
 
     core_flows = to_core_oauth_flows(v03_flows)
-    # The last one set wins in proto oneof. In conversions.py order is:
-    # authorization_code, client_credentials, implicit, password.
-    # So client_credentials should win over authorization_code.
-    assert core_flows.WhichOneof('flow') == 'client_credentials'
-    assert core_flows.client_credentials.token_url == 'http://token2'  # noqa: S105
+    # Chosen by LEGACY_OAUTH_FLOW_PRECEDENCE, not by assignment order.
+    assert core_flows.WhichOneof('flow') == 'authorization_code'
+    assert core_flows.authorization_code.token_url == 'http://token'  # noqa: S105
 
 
 def test_to_core_part_data_part_with_metadata_not_compat():
@@ -1947,6 +2060,18 @@ def test_task_db_conversion():
     assert v10_restored.context_id == v10_task.context_id
     assert v10_restored.status.state == v10_task.status.state
     assert v10_restored.metadata == v10_task.metadata
+
+
+def test_task_db_conversion_sets_last_updated():
+    """The status timestamp becomes last_updated, as in the v1.0 model."""
+    v10_task = pb2_v10.Task(id='task-123', context_id='ctx-456')
+    v10_task.status.timestamp.FromJsonString('2026-10-01T12:00:00Z')
+
+    model = core_to_compat_task_model(v10_task, 'owner-789')
+    assert model.last_updated == datetime(2026, 10, 1, 12, 0)
+
+    v10_task.status.ClearField('timestamp')
+    assert core_to_compat_task_model(v10_task, 'owner-789').last_updated is None
 
 
 def test_push_notification_config_db_conversion():

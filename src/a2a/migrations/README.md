@@ -25,7 +25,7 @@ Migrations require the `DATABASE_URL` environment variable to be set with an `as
 You can set it globally with `export DATABASE_URL`. Examples for SQLite, PostgreSQL and MySQL, respectively:
 
 ```bash
-export DATABASE_URL="sqlite+aiosqlite://user:pass@host:port/your_database_name"
+export DATABASE_URL="sqlite+aiosqlite:///your_database_name.db"
 
 export DATABASE_URL="postgresql+asyncpg://user:pass@localhost/your_database_name"
 
@@ -37,6 +37,8 @@ Or you can use the `--database-url` flag to specify the database URL for a singl
 
 ### 3. Apply Migrations
 Always run this command after installing or upgrading the SDK to ensure your database matches the required schema. This will upgrade the tables `tasks` and `push_notification_configs` in your database by adding columns `owner` and `last_updated` and an index `(owner, last_updated)` to the `tasks` table and a column `owner` to the `push_notification_configs` table.
+
+Revision `b5e3d1c8a2f7` creates two additive tables, `task_versions` and `task_events`, used only by the clustered multi-server stores (`a2a.server.cluster`). It leaves the `tasks` table untouched, so deployments that use the default `DatabaseTaskStore` need not run it and are unaffected. Run it only when adopting a `VersionedTaskStore` for multi-server deployment.
 
 ```bash
 uv run a2a-db

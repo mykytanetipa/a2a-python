@@ -5,7 +5,6 @@ from typing import Any, NamedTuple
 from unittest.mock import ANY, AsyncMock, patch
 
 import grpc
-import httpx
 import pytest
 import pytest_asyncio
 
@@ -49,6 +48,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
@@ -57,6 +57,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import (
     PROTOCOL_VERSION_CURRENT,
     VERSION_HEADER,
@@ -81,6 +82,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.timestamp_pb2 import Timestamp
 from starlette.applications import Starlette
+
+
+pytestmark = pytest.mark.httpx2
 
 
 # --- Test Constants ---
@@ -245,7 +249,9 @@ def jsonrpc_setup(http_base_setup) -> TransportSetup:
         request_handler=mock_request_handler, rpc_url='/'
     )
     app = Starlette(routes=[*agent_card_routes, *jsonrpc_routes])
-    httpx_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app))
+    httpx_client = httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app)
+    )
     factory = ClientFactory(
         config=ClientConfig(
             httpx_client=httpx_client,
@@ -265,7 +271,9 @@ def rest_setup(http_base_setup) -> TransportSetup:
         agent_card=agent_card, card_url='/'
     )
     app = Starlette(routes=[*rest_routes, *agent_card_routes])
-    httpx_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app))
+    httpx_client = httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app)
+    )
     factory = ClientFactory(
         config=ClientConfig(
             httpx_client=httpx_client,
@@ -424,7 +432,13 @@ async def test_client_sends_message_streaming(transport_setups) -> None:
     assert task is not None
     assert task.id == TASK_FROM_STREAM.id
 
-    handler.on_message_send_stream.assert_called_once_with(params, ANY)
+    assert not params.HasField('configuration')
+    expected_on_wire = SendMessageRequest(
+        message=message_to_send, configuration=SendMessageConfiguration()
+    )
+    handler.on_message_send_stream.assert_called_once_with(
+        expected_on_wire, ANY
+    )
 
     await client.close()
 
@@ -453,7 +467,11 @@ async def test_client_sends_message_blocking(transport_setups) -> None:
     task = event.task
     assert task is not None
     assert task.id == TASK_FROM_BLOCKING.id
-    handler.on_message_send.assert_awaited_once_with(params, ANY)
+    assert not params.HasField('configuration')
+    expected_on_wire = SendMessageRequest(
+        message=message_to_send, configuration=SendMessageConfiguration()
+    )
+    handler.on_message_send.assert_awaited_once_with(expected_on_wire, ANY)
 
     await client.close()
 
@@ -718,8 +736,8 @@ async def test_json_transport_get_signed_base_card(
         request_handler=mock_request_handler, rpc_url='/'
     )
     app = Starlette(routes=[*agent_card_routes, *jsonrpc_routes])
-    httpx_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
+    httpx_client = httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app),
         headers={VERSION_HEADER: PROTOCOL_VERSION_CURRENT},
     )
 
@@ -795,8 +813,8 @@ async def test_client_get_signed_extended_card(
         request_handler=mock_request_handler, rpc_url='/'
     )
     app = Starlette(routes=[*agent_card_routes, *jsonrpc_routes])
-    httpx_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
+    httpx_client = httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app),
         headers={VERSION_HEADER: PROTOCOL_VERSION_CURRENT},
     )
 
@@ -876,8 +894,8 @@ async def test_client_get_signed_base_and_extended_cards(
         request_handler=mock_request_handler, rpc_url='/'
     )
     app = Starlette(routes=[*agent_card_routes, *jsonrpc_routes])
-    httpx_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
+    httpx_client = httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app),
         headers={VERSION_HEADER: PROTOCOL_VERSION_CURRENT},
     )
 
@@ -1104,7 +1122,11 @@ async def test_server_rejects_stream_on_validation_error(
                 'json': {
                     'jsonrpc': '2.0',
                     'method': 'SendMessage',
-                    'params': {'message': 'should be an object'},
+                    # A field of the wrong shape, not merely an unknown
+                    # one: `{'message': 'a string'}` now parses to an empty
+                    # Message and is rejected by the handler's required-field
+                    # validation, which a mock handler does not run.
+                    'params': {'message': {'parts': 'should be a list'}},
                     'id': 1,
                 }
             },
@@ -1146,7 +1168,8 @@ async def test_jsonrpc_malformed_payload(
         pytest.param(
             'POST',
             '/message:send',
-            {'json': {'message': 'should be an object'}},
+            # Wrong shape rather than an unknown name; see the JSON-RPC case.
+            {'json': {'message': {'parts': 'should be a list'}}},
             id='wrong-body-type',
         ),
         pytest.param(

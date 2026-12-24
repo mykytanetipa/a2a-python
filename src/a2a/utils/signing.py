@@ -1,3 +1,4 @@
+import binascii
 import json
 
 from collections.abc import Callable
@@ -22,6 +23,7 @@ except ImportError as e:
 
 from a2a.types import AgentCard, AgentCardSignature
 from a2a.utils._jcs import MAX_DEPTH, CanonicalizationError, canonicalize
+from a2a.utils.proto_utils import warn_on_missing_required_fields
 
 
 class SignatureVerificationError(Exception):
@@ -58,6 +60,9 @@ def create_agent_card_signer(
     header: dict[str, Any] | None = None,
 ) -> Callable[[AgentCard], AgentCard]:
     """Creates a function that signs an AgentCard and adds the signature.
+
+    The returned function appends the signature to the card it is given, in
+    place, so call it on a copy if the original must stay unchanged.
 
     Args:
         signing_key: The private key for signing.
@@ -143,6 +148,13 @@ def create_signature_verifier(
                     agent_card_signature.protected.encode('utf-8')
                 ).decode('utf-8')
                 protected_header = json.loads(protected_header_json)
+            except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+
+            if not isinstance(protected_header, dict):
+                continue
+
+            try:
                 kid = protected_header.get('kid')
                 jku = protected_header.get('jku')
                 verification_key = key_provider(kid, jku)
@@ -164,15 +176,16 @@ def create_signature_verifier(
     return signature_verifier
 
 
-def _clean_empty(d: Any, depth: int = 0) -> Any:
+def _clean_empty(d: Any, depth: int = 1) -> Any:
     """Recursively remove empty strings, lists and dicts from a dictionary.
 
     Depth is bounded for the same reason canonicalization is: nesting reaches
     this function from `AgentExtension.params`, and without the bound a deeply
     nested card exhausts the interpreter stack here, before the canonicalizer
-    ever gets the chance to reject it.
+    ever gets the chance to reject it. `depth` counts open containers on the
+    path to `d`, the outermost at 1, and matches `_jcs.MAX_DEPTH`'s rule.
     """
-    if depth > MAX_DEPTH:
+    if isinstance(d, (dict, list)) and depth > MAX_DEPTH:
         raise CanonicalizationError(
             f'nesting exceeds the maximum depth of {MAX_DEPTH}'
         )
@@ -197,6 +210,9 @@ def _clean_empty(d: Any, depth: int = 0) -> Any:
 
 def _canonicalize_agent_card(agent_card: AgentCard) -> str:
     """Canonicalizes the Agent Card JSON according to RFC 8785 (JCS)."""
+    warn_on_missing_required_fields(
+        agent_card, 'agent_card passed to _canonicalize_agent_card:'
+    )
     card_dict = MessageToDict(
         agent_card,
     )

@@ -1,14 +1,17 @@
 import asyncio
 import importlib
 import sys
+import warnings
 
 from collections.abc import Callable, Generator
 from typing import Any, NoReturn
 from unittest import mock
 
+import a2a.utils
 import pytest
 
 from a2a.server.events.event_queue import QueueShutDown
+from a2a.utils import telemetry
 from a2a.utils.telemetry import trace_class, trace_function
 
 
@@ -38,6 +41,10 @@ def reload_telemetry_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[Callable[[str | None], Any], None, None]:
     """Fixture to handle telemetry module reloading with env var control."""
+    # Puts the original module back afterwards: decorators applied across the
+    # SDK, and the OpenTelemetry plugin, keep using it.
+    monkeypatch.setattr(a2a.utils, 'telemetry', telemetry)
+    monkeypatch.setitem(sys.modules, 'a2a.utils.telemetry', telemetry)
 
     def _reload(env_value: str | None = None) -> Any:
         if env_value is None:
@@ -54,9 +61,6 @@ def reload_telemetry_module(
         return module
 
     yield _reload
-
-    # Cleanup to ensure other tests aren't affected by a "poisoned" sys.modules
-    sys.modules.pop('a2a.utils.telemetry', None)
 
 
 def test_trace_function_sync_success(mock_span: mock.MagicMock) -> None:
@@ -269,6 +273,42 @@ def test_env_var_disabled_logs_message(
     assert 'OTEL_INSTRUMENTATION_A2A_SDK_ENABLED' in caplog.text
 
 
+@pytest.mark.xdist_group(name='telemetry_isolation')
+@pytest.mark.parametrize(
+    ('env_value', 'warns'), [(None, True), ('true', True), ('false', False)]
+)
+def test_legacy_tracing_warns_that_it_is_deprecated(
+    reload_telemetry_module: Callable[[str | None], Any],
+    env_value: str | None,
+    warns: bool,
+) -> None:
+    """Legacy tracing warns that it's deprecated whenever it's on."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reload_telemetry_module(env_value)
+
+    deprecations = [
+        w for w in caught if issubclass(w.category, DeprecationWarning)
+    ]
+    assert bool(deprecations) is warns
+
+
+def test_disable_tracing_stops_spans_on_decorated_functions(
+    monkeypatch: pytest.MonkeyPatch, mock_tracer: mock.MagicMock
+) -> None:
+    """Functions decorated before tracing is disabled run without a span."""
+    monkeypatch.setattr(telemetry, 'otel_enabled', True)
+
+    @trace_function
+    def foo() -> int:
+        return 42
+
+    telemetry.disable_tracing()
+
+    assert foo() == 42
+    mock_tracer.start_as_current_span.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('exc_cls', [asyncio.CancelledError, QueueShutDown])
 async def test_trace_function_async_non_error_exception_does_not_mark_span_error(
@@ -294,3 +334,45 @@ async def test_trace_function_async_non_error_exception_does_not_mark_span_error
     # the span was never marked as failed.
     for call in mock_span.set_status.call_args_list:
         assert 'description' not in call.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('exc_cls', 'is_error'), [(QueueShutDown, False), (ValueError, True)]
+)
+async def test_span_status_with_real_otel_sdk(
+    exc_cls: type[Exception], is_error: bool
+) -> None:
+    """Check the status a real OTel SDK span ends with.
+
+    The mocked-tracer tests only see the wrapper's own calls. By default,
+    `start_as_current_span` also records any exception leaving its block and
+    marks the span ERROR, which would turn a `QueueShutDown` into an error
+    span and record every exception twice.
+    """
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from opentelemetry.trace import StatusCode
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    with mock.patch(
+        'opentelemetry.trace.get_tracer', side_effect=provider.get_tracer
+    ):
+
+        @trace_function
+        async def fail() -> NoReturn:
+            await asyncio.sleep(0)
+            raise exc_cls
+
+        with pytest.raises(exc_cls):
+            await fail()
+
+    (span,) = exporter.get_finished_spans()
+    assert (span.status.status_code is StatusCode.ERROR) is is_error
+    assert [event.name for event in span.events] == ['exception']

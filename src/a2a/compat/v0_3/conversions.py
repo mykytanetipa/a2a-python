@@ -1,4 +1,5 @@
 import base64
+import logging
 
 from typing import Any
 
@@ -8,6 +9,9 @@ from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.versions import is_legacy_version
 from a2a.types import a2a_pb2 as pb2_v10
 from a2a.utils import constants, errors
+
+
+logger = logging.getLogger(__name__)
 
 
 _COMPAT_TO_CORE_TASK_STATE: dict[types_v03.TaskState, Any] = {
@@ -317,7 +321,8 @@ def to_core_send_message_configuration(
                 compat_config.push_notification_config
             )
         )
-    if compat_config.history_length is not None:
+    # v0.3 treats 0 as unlimited, so leave it unset.
+    if compat_config.history_length:
         core_config.history_length = compat_config.history_length
     if compat_config.blocking is not None:
         core_config.return_immediately = not compat_config.blocking
@@ -458,10 +463,34 @@ def to_compat_security_requirement(
     }
 
 
+def _keep_safest_oauth_flow(
+    compat_flows: types_v03.OAuthFlows,
+) -> types_v03.OAuthFlows:
+    """Drop all but the safest flow of a 0.3 object that declares several."""
+    present = [
+        attr
+        for _, attr in constants.LEGACY_OAUTH_FLOW_PRECEDENCE
+        if getattr(compat_flows, attr) is not None
+    ]
+    if len(present) <= 1:
+        return compat_flows
+    kept = present[0]
+    logger.warning(
+        '0.3 OAuth2 scheme lists multiple flows %s; keeping %r.',
+        present,
+        kept,
+    )
+    return types_v03.OAuthFlows(**{kept: getattr(compat_flows, kept)})
+
+
 def to_core_oauth_flows(
     compat_flows: types_v03.OAuthFlows,
 ) -> pb2_v10.OAuthFlows:
-    """Convert oauth flows to v1.0 core type."""
+    """Convert oauth flows to v1.0 core type.
+
+    1.0 `OAuthFlows` is a oneof, so only the safest declared flow is kept.
+    """
+    compat_flows = _keep_safest_oauth_flow(compat_flows)
     core_flows = pb2_v10.OAuthFlows()
     if compat_flows.authorization_code:
         f = pb2_v10.AuthorizationCodeOAuthFlow(
@@ -1074,7 +1103,8 @@ def to_core_get_task_request(
     """Convert get task request to v1.0 core type."""
     core_req = pb2_v10.GetTaskRequest()
     core_req.id = compat_req.params.id
-    if compat_req.params.history_length is not None:
+    # v0.3 treats 0 as unlimited, so leave it unset.
+    if compat_req.params.history_length:
         core_req.history_length = compat_req.params.history_length
     return core_req
 

@@ -5,7 +5,7 @@ import unittest
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import pytest
 
 from a2a.auth.user import User
 from a2a.server.context import ServerCallContext
@@ -22,7 +22,11 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
+from a2a.utils._httpx_compat import httpx_lib
 from google.protobuf.json_format import MessageToDict
+
+
+pytestmark = pytest.mark.httpx2
 
 
 # Suppress logging for cleaner test output, can be enabled for debugging
@@ -44,8 +48,11 @@ def _create_sample_push_config(
     url: str = 'http://example.com/callback',
     config_id: str = 'cfg1',
     token: str | None = None,
+    task_id: str = '',
 ) -> TaskPushNotificationConfig:
-    return TaskPushNotificationConfig(id=config_id, url=url, token=token)
+    return TaskPushNotificationConfig(
+        id=config_id, url=url, token=token, task_id=task_id
+    )
 
 
 class SampleUser(User):
@@ -91,7 +98,7 @@ def _set_info_in_thread(
 
 class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.mock_httpx_client = AsyncMock(spec=httpx.AsyncClient)
+        self.mock_httpx_client = AsyncMock(spec=httpx_lib.AsyncClient)
         self.config_store = InMemoryPushNotificationConfigStore()
         self.notifier = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
@@ -103,7 +110,9 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
 
     async def test_set_info_adds_new_config(self) -> None:
         task_id = 'task_new'
-        config = _create_sample_push_config(url='http://new.url/callback')
+        config = _create_sample_push_config(
+            task_id=task_id, url='http://new.url/callback'
+        )
 
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
@@ -112,17 +121,38 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(retrieved, [config])
 
+    async def test_set_info_returns_the_stored_config_without_mutating_input(
+        self,
+    ) -> None:
+        task_id = 'task_normalize'
+        config = TaskPushNotificationConfig(url='http://normalize.url/callback')
+
+        stored = await self.config_store.set_info(
+            task_id, config, MINIMAL_CALL_CONTEXT
+        )
+
+        assert (stored.task_id, stored.id) == (task_id, task_id)
+        assert (config.task_id, config.id) == ('', '')
+        retrieved = await self.config_store.get_info(
+            task_id, MINIMAL_CALL_CONTEXT
+        )
+        self.assertEqual(retrieved, [stored])
+
     async def test_set_info_appends_to_existing_config(self) -> None:
         task_id = 'task_update'
         initial_config = _create_sample_push_config(
-            url='http://initial.url/callback', config_id='cfg_initial'
+            task_id=task_id,
+            url='http://initial.url/callback',
+            config_id='cfg_initial',
         )
         await self.config_store.set_info(
             task_id, initial_config, MINIMAL_CALL_CONTEXT
         )
 
         updated_config = _create_sample_push_config(
-            url='http://updated.url/callback', config_id='cfg_updated'
+            task_id=task_id,
+            url='http://updated.url/callback',
+            config_id='cfg_updated',
         )
         await self.config_store.set_info(
             task_id, updated_config, MINIMAL_CALL_CONTEXT
@@ -164,7 +194,9 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_info_existing_config(self) -> None:
         task_id = 'task_get_exist'
-        config = _create_sample_push_config(url='http://get.this/callback')
+        config = _create_sample_push_config(
+            task_id=task_id, url='http://get.this/callback'
+        )
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
         retrieved_config = await self.config_store.get_info(
@@ -220,7 +252,7 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
         # Mock the post call to simulate success
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -247,7 +279,7 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
         # Mock the post call to simulate success
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -287,11 +319,11 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
         mock_response = MagicMock(
-            spec=httpx.Response
+            spec=httpx_lib.Response
         )  # Use MagicMock for status_code attribute
         mock_response.status_code = 404
         mock_response.text = 'Not Found'
-        http_error = httpx.HTTPStatusError(
+        http_error = httpx_lib.HTTPStatusError(
             'Not Found', request=MagicMock(), response=mock_response
         )
         self.mock_httpx_client.post.side_effect = http_error
@@ -316,7 +348,9 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         config = _create_sample_push_config(url='http://notify.me/req_error')
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
-        request_error = httpx.RequestError('Network issue', request=MagicMock())
+        request_error = httpx_lib.RequestError(
+            'Network issue', request=MagicMock()
+        )
         self.mock_httpx_client.post.side_effect = request_error
 
         await self.notifier.send_notification(task_id, task_data)
@@ -345,7 +379,7 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         # It only supports token-based auth via the token field
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -525,8 +559,8 @@ class TestPushNotificationDispatchAcrossOwners(
     """
 
     def setUp(self) -> None:
-        self.mock_httpx_client = AsyncMock(spec=httpx.AsyncClient)
-        mock_response = AsyncMock(spec=httpx.Response)
+        self.mock_httpx_client = AsyncMock(spec=httpx_lib.AsyncClient)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 

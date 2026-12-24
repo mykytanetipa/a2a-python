@@ -1,11 +1,12 @@
 import logging
 
 from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from functools import wraps
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 from a2a.client.errors import A2AClientError, A2AClientTimeoutError
-from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
+from a2a.utils.errors import A2A_REASON_TO_ERROR, JSON_RPC_ERROR_CODE_MAP
 
 
 try:
@@ -17,6 +18,10 @@ except ImportError as e:
         "'pip install a2a-sdk[grpc]'"
     ) from e
 
+
+from google.rpc import (  # type: ignore[reportMissingModuleSource]
+    error_details_pb2,
+)
 
 from a2a.client.client import ClientCallContext, ClientConfig
 from a2a.client.optionals import Channel
@@ -33,6 +38,7 @@ from a2a.compat.v0_3 import (
 from a2a.compat.v0_3.extension_headers import add_legacy_extension_header
 from a2a.types import a2a_pb2
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
+from a2a.utils.grpc_status import status_from_call
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
@@ -53,6 +59,18 @@ def _map_grpc_error(e: grpc.aio.AioRpcError) -> NoReturn:
         exception_cls = _A2A_ERROR_NAME_TO_CLS.get(error_type_name)
         if exception_cls:
             raise exception_cls(error_message) from e
+
+    # Other v0.3 servers (a2a-go) name the error in ErrorInfo.reason instead.
+    status = status_from_call(cast('grpc.Call', e))
+    if status is not None:
+        for detail in status.details:
+            # `.DESCRIPTOR` is typed as a py/C union; `.Is` wants a Descriptor.
+            if detail.Is(error_details_pb2.ErrorInfo.DESCRIPTOR):  # ty: ignore[invalid-argument-type]
+                error_info = error_details_pb2.ErrorInfo()
+                detail.Unpack(error_info)
+                exception_cls = A2A_REASON_TO_ERROR.get(error_info.reason)
+                if error_info.domain == 'a2a-protocol.org' and exception_cls:
+                    raise exception_cls(status.message) from e
     raise A2AClientError(f'gRPC Error {e.code().name}: {e.details()}') from e
 
 
@@ -73,8 +91,9 @@ def _handle_grpc_stream_exception(
     @wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
-            async for item in func(*args, **kwargs):
-                yield item
+            async with aclosing(func(*args, **kwargs)) as stream:
+                async for item in stream:
+                    yield item
         except grpc.aio.AioRpcError as e:
             _map_grpc_error(e)
 
@@ -125,6 +144,7 @@ class CompatGrpcTransport(ClientTransport):
         resp_proto = await self.stub.SendMessage(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
 
         which = resp_proto.WhichOneof('payload')
@@ -164,16 +184,20 @@ class CompatGrpcTransport(ClientTransport):
         stream = self.stub.SendStreamingMessage(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
-        while True:
-            response = await stream.read()
-            if response == grpc.aio.EOF:  # type: ignore[attr-defined]
-                break
-            yield conversions.to_core_stream_response(
-                types_v03.SendStreamingMessageSuccessResponse(
-                    result=proto_utils.FromProto.stream_response(response)
+        try:
+            while True:
+                response = await stream.read()
+                if response == grpc.aio.EOF:  # type: ignore[attr-defined]
+                    break
+                yield conversions.to_core_stream_response(
+                    types_v03.SendStreamingMessageSuccessResponse(
+                        result=proto_utils.FromProto.stream_response(response)
+                    )
                 )
-            )
+        finally:
+            stream.cancel()
 
     @_handle_grpc_stream_exception
     async def subscribe(
@@ -190,16 +214,20 @@ class CompatGrpcTransport(ClientTransport):
         stream = self.stub.TaskSubscription(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
-        while True:
-            response = await stream.read()
-            if response == grpc.aio.EOF:  # type: ignore[attr-defined]
-                break
-            yield conversions.to_core_stream_response(
-                types_v03.SendStreamingMessageSuccessResponse(
-                    result=proto_utils.FromProto.stream_response(response)
+        try:
+            while True:
+                response = await stream.read()
+                if response == grpc.aio.EOF:  # type: ignore[attr-defined]
+                    break
+                yield conversions.to_core_stream_response(
+                    types_v03.SendStreamingMessageSuccessResponse(
+                        result=proto_utils.FromProto.stream_response(response)
+                    )
                 )
-            )
+        finally:
+            stream.cancel()
 
     @_handle_grpc_exception
     async def get_task(
@@ -216,6 +244,7 @@ class CompatGrpcTransport(ClientTransport):
         resp_proto = await self.stub.GetTask(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
         return conversions.to_core_task(proto_utils.FromProto.task(resp_proto))
 
@@ -244,6 +273,7 @@ class CompatGrpcTransport(ClientTransport):
         resp_proto = await self.stub.CancelTask(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
         return conversions.to_core_task(proto_utils.FromProto.task(resp_proto))
 
@@ -270,6 +300,7 @@ class CompatGrpcTransport(ClientTransport):
         resp_proto = await self.stub.CreateTaskPushNotificationConfig(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
         return conversions.to_core_task_push_notification_config(
             proto_utils.FromProto.task_push_notification_config(resp_proto)
@@ -289,6 +320,7 @@ class CompatGrpcTransport(ClientTransport):
         resp_proto = await self.stub.GetTaskPushNotificationConfig(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
         return conversions.to_core_task_push_notification_config(
             proto_utils.FromProto.task_push_notification_config(resp_proto)
@@ -308,6 +340,7 @@ class CompatGrpcTransport(ClientTransport):
         resp_proto = await self.stub.ListTaskPushNotificationConfig(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
         return conversions.to_core_list_task_push_notification_config_response(
             proto_utils.FromProto.list_task_push_notification_config_response(
@@ -329,6 +362,7 @@ class CompatGrpcTransport(ClientTransport):
         await self.stub.DeleteTaskPushNotificationConfig(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
 
     @_handle_grpc_exception
@@ -343,6 +377,7 @@ class CompatGrpcTransport(ClientTransport):
         resp_proto = await self.stub.GetAgentCard(
             req_proto,
             metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
         )
         card = conversions.to_core_agent_card(
             proto_utils.FromProto.agent_card(resp_proto)
@@ -370,3 +405,9 @@ class CompatGrpcTransport(ClientTransport):
                 metadata.append((key.lower(), value))
 
         return metadata
+
+    def _get_grpc_timeout(
+        self, context: ClientCallContext | None
+    ) -> float | None:
+        """Returns the per-call deadline in seconds, if one is set."""
+        return context.timeout if context else None
