@@ -27,6 +27,15 @@ body:
         formatted into code, so no need for backticks.
       render: shell
   - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      description: Bug reports are triaged automatically. If the bug is confirmed
+        and this box is ticked, the issue is assigned to you. You can also claim
+        it later by commenting `/claim`.
+      options:
+        - label: I want to contribute the fix for this bug
+  - type: checkboxes
     id: terms
     attributes:
       label: Code of Conduct

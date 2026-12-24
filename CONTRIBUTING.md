@@ -11,6 +11,34 @@ use GitHub pull requests for this purpose. Consult
 [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
 information on using pull requests.
 
+### Issues come first
+
+Every pull request must fix an issue that is assigned to its author. A pull
+request without `Fixes #<issue number>` in its description, or from an author
+who is not assigned to that issue, is closed automatically. It reopens by
+itself once the issue is assigned to the author, so do not open a new one.
+Maintainers and bots are exempt.
+
+How an issue gets assigned:
+
+- **Bug reports** are triaged by an automated assistant. It checks the report
+  against the A2A specification, tries to reproduce it, and posts the result
+  with a suggested fix.
+  - If the bug is confirmed and you ticked "I want to contribute the fix" in
+    the bug report, the issue is assigned to you.
+  - Otherwise anyone can take a confirmed bug by commenting `/claim` on it.
+  - A claim lapses if no pull request is opened within 7 days. The issue is
+    then unassigned and can be claimed again.
+  - If the bug is not confirmed, the issue is labeled `status:pending closure`
+    and closed after 7 days. Comment `/challenge <explanation>` to have the
+    triage run again with your explanation.
+- **Feature requests** are assigned by maintainers.
+
+Pull requests are reviewed by an automated reviewer first. Address its comments
+by pushing a fix or by replying, then comment `/review` (a review also starts
+by itself after your last push). When no comments are left open, the pull
+request is labeled `status:ready for review` for a maintainer.
+
 ### Contributor Guide
 
 You may follow these steps to contribute:
