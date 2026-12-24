@@ -1,0 +1,99 @@
+---
+name: Reopen pull requests on assignment
+
+# Counterpart of require-assigned-issue.yml: when an issue is assigned, reopen
+# the assignee's pull requests that were closed for linking this issue without
+# being assigned to it.
+on:
+  issues:
+    types: [assigned]
+
+permissions: {}
+
+jobs:
+  reopen:
+    name: Reopen pull requests on assignment
+    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'mykytanetipa/a2a-python'
+        && !github.event.issue.pull_request
+    permissions:
+      issues: read
+      pull-requests: write
+    steps:
+      - name: Reopen the assignee's closed pull requests
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const LABEL = 'missing-issue-link';
+            const MARKER = '<!-- require-assigned-issue -->';
+            const { owner, repo } = context.repo;
+            const issueNumber = context.payload.issue.number;
+            const assignee = context.payload.assignee.login;
+
+            // Same closing-keyword pattern as require-assigned-issue.yml.
+            const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const slug = `${esc(owner)}/${esc(repo)}`;
+            const ref =
+              `(?:#|${slug}#|https?://github\\.com/${slug}/issues/)`;
+            const closing = new RegExp(
+              `\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b:?\\s+${ref}(\\d+)\\b`,
+              'gi',
+            );
+
+            const candidates = await github.paginate(
+              github.rest.issues.listForRepo,
+              {
+                owner, repo, state: 'closed', labels: LABEL,
+                creator: assignee, per_page: 100,
+              },
+            );
+            for (const item of candidates) {
+              if (!item.pull_request) continue;
+              const text = (item.body || '').replace(/<!--[\s\S]*?-->/g, '');
+              const linked = [...text.matchAll(closing)].map(
+                (m) => Number(m[1]),
+              );
+              if (!linked.includes(issueNumber)) continue;
+
+              const number = item.number;
+              let message =
+                `#${issueNumber} is now assigned to the author. This pull ` +
+                'request is open for review again.';
+              try {
+                await github.rest.pulls.update({
+                  owner, repo, pull_number: number, state: 'open',
+                });
+              } catch (e) {
+                core.warning(`could not reopen #${number}: ${e.message}`);
+                message =
+                  `#${issueNumber} is now assigned to the author, but this ` +
+                  'pull request could not be reopened. This happens when ' +
+                  'its branch was deleted or force-pushed while it was ' +
+                  'closed. Please open a new pull request.';
+              }
+              try {
+                await github.rest.issues.removeLabel({
+                  owner, repo, issue_number: number, name: LABEL,
+                });
+              } catch (e) {
+                if (e.status !== 404) throw e;
+              }
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner, repo, issue_number: number, per_page: 100 },
+              );
+              const previous = comments.find(
+                (c) => c.user.type === 'Bot' && c.body.includes(MARKER),
+              );
+              const body = `${MARKER}\n${message}`;
+              if (previous) {
+                await github.rest.issues.updateComment({
+                  owner, repo, comment_id: previous.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: number, body,
+                });
+              }
+            }

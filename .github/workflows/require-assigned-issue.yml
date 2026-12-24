@@ -1,0 +1,195 @@
+---
+name: Require assigned issue
+
+# Closes a community pull request that does not fix an open issue assigned to
+# its author, and reopens it once the description links such an issue.
+# Maintainers and bots are exempt. See CONTRIBUTING.md, "Issues come first".
+#
+# Security: pull_request_target runs this file from the base branch with a
+# write token. Do not check out the pull request's code here, and do not put
+# pull request text into a shell command.
+on:
+  pull_request_target:
+    types: [opened, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: require-assigned-issue-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Require assigned issue
+    runs-on: ubuntu-latest
+    if: github.repository == 'mykytanetipa/a2a-python'
+    permissions:
+      issues: read
+      pull-requests: write
+    steps:
+      - name: Check the linked issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const LABEL = 'missing-issue-link';
+            const MARKER = '<!-- require-assigned-issue -->';
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request.number;
+
+            // Read the live state: the event payload is stale on a re-run.
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: number,
+            });
+            const author = pr.user.login;
+            if (pr.merged) return;
+
+            if (pr.user.type === 'Bot') {
+              core.info(`exempt: ${author} is a bot`);
+              return;
+            }
+            // A failed lookup fails the job and leaves the pull request
+            // open, so an API error never closes a maintainer's work.
+            const { data: access } =
+              await github.rest.repos.getCollaboratorPermissionLevel({
+                owner, repo, username: author,
+              });
+            const role = access.role_name || access.permission;
+            if (['admin', 'maintain', 'write'].includes(role)) {
+              core.info(`exempt: ${author} has role ${role}`);
+              return;
+            }
+
+            // Closing keywords that point at an issue of this repository.
+            const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const slug = `${esc(owner)}/${esc(repo)}`;
+            const ref =
+              `(?:#|${slug}#|https?://github\\.com/${slug}/issues/)`;
+            const closing = new RegExp(
+              `\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b:?\\s+${ref}(\\d+)\\b`,
+              'gi',
+            );
+            const text = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            const linked = [
+              ...new Set([...text.matchAll(closing)].map((m) => Number(m[1]))),
+            ].slice(0, 5);
+
+            const openIssues = [];
+            let assigned = false;
+            for (const n of linked) {
+              let issue;
+              try {
+                ({ data: issue } = await github.rest.issues.get({
+                  owner, repo, issue_number: n,
+                }));
+              } catch (e) {
+                if (e.status === 404 || e.status === 410) continue;
+                throw e;
+              }
+              if (issue.pull_request || issue.state !== 'open') continue;
+              openIssues.push(n);
+              if (issue.assignees.some(
+                (a) => a.login.toLowerCase() === author.toLowerCase(),
+              )) {
+                assigned = true;
+                break;
+              }
+            }
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number: number, per_page: 100 },
+            );
+            const previous = comments.find(
+              (c) => c.user.type === 'Bot' && c.body.includes(MARKER),
+            );
+            const say = async (message) => {
+              const body = `${MARKER}\n${message}`;
+              if (previous) {
+                await github.rest.issues.updateComment({
+                  owner, repo, comment_id: previous.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: number, body,
+                });
+              }
+            };
+            const flagged = pr.labels.some((l) => l.name === LABEL);
+
+            if (assigned) {
+              if (!flagged) return;
+              try {
+                await github.rest.issues.removeLabel({
+                  owner, repo, issue_number: number, name: LABEL,
+                });
+              } catch (e) {
+                if (e.status !== 404) throw e;
+              }
+              if (pr.state === 'closed') {
+                try {
+                  await github.rest.pulls.update({
+                    owner, repo, pull_number: number, state: 'open',
+                  });
+                } catch (e) {
+                  await say(
+                    'The linked issue is assigned to the author, but this ' +
+                    'pull request could not be reopened. This happens when ' +
+                    'its branch was deleted or force-pushed while it was ' +
+                    'closed. Please open a new pull request.',
+                  );
+                  return;
+                }
+              }
+              await say(
+                'The linked issue is assigned to the author. This pull ' +
+                'request is open for review again.',
+              );
+              return;
+            }
+
+            // Already closed, by this check or by a person: nothing to do.
+            if (pr.state === 'closed') return;
+
+            const guide =
+              `https://github.com/${owner}/${repo}/blob/` +
+              `${pr.base.repo.default_branch}/CONTRIBUTING.md`;
+            let reason;
+            let steps;
+            if (openIssues.length > 0) {
+              const refs = openIssues.map((n) => `#${n}`).join(', ');
+              const verb = openIssues.length > 1 ? 'are' : 'is';
+              reason = `${refs} ${verb} not assigned to the author of this pull request`;
+              steps = [
+                `Get ${refs} assigned to you. On a confirmed bug, comment ` +
+                  'the claim command described in the contributing guide. ' +
+                  'Feature requests are assigned by maintainers.',
+              ];
+            } else if (linked.length > 0) {
+              reason = 'the issue it links is closed or is not an issue';
+              steps = [
+                'Link an open issue with `Fixes #<issue number>` in the ' +
+                  'description.',
+                'Get that issue assigned to you.',
+              ];
+            } else {
+              reason = 'its description does not link an issue';
+              steps = [
+                'Find or open the issue that this change fixes.',
+                'Get that issue assigned to you.',
+                'Edit the description to include `Fixes #<issue number>`.',
+              ];
+            }
+            await github.rest.issues.addLabels({
+              owner, repo, issue_number: number, labels: [LABEL],
+            });
+            await say(
+              `This pull request was closed automatically because ${reason}.\n\n` +
+              'What to do:\n' +
+              steps.map((s, i) => `${i + 1}. ${s}`).join('\n') +
+              '\n\nThis pull request reopens by itself when it links an open ' +
+              'issue that is assigned to you, so please do not open a new ' +
+              `one. The rule is explained in the [contributing guide](${guide}).`,
+            );
+            await github.rest.pulls.update({
+              owner, repo, pull_number: number, state: 'closed',
+            });

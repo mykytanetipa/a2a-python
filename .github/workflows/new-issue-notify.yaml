@@ -11,6 +11,12 @@ jobs:
   notify-new-issue:
     name: Notify on new issue
     runs-on: ubuntu-latest
+    # Bug reports are assigned by the triage flow: an assignee on a bug means
+    # that person claimed the fix. Everything else goes to the triage owners.
+    if: >-
+      github.repository == 'mykytanetipa/a2a-python'
+        && github.event.issue.type.name != 'Bug'
+        && !startsWith(github.event.issue.title, '[Bug]')
     permissions:
       issues: write
 
